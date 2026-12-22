@@ -549,6 +549,14 @@ public:
         return setPropertyData (address, DataType { newValue });
     }
 
+    bool setVariableSizeProperty (PropertyAddress address, const MemoryBlock& newValue)
+    {
+        DataType property;
+        property.data = newValue.getData();
+        property.size = (UInt32) newValue.getSize();
+        return setPropertyData (address, property);
+    }
+
     std::shared_ptr<PropertyListener> createPropertyListener (PropertySelector selector, PropertyListener::Callback callback)
     {
         return std::make_shared<PropertyListener> (getId(), selector, PropertyScope::wildcard, std::move (callback));
@@ -874,6 +882,28 @@ public:
     std::vector<AudioStream> getStreams (PlaybackDirection direction) const
     {
         return getPropertyArray<AudioStream> ({ kAudioDevicePropertyStreams, direction });
+    }
+
+    /*  While an IOProc uses an input stream, macOS reports the process as
+        recording and shows its microphone indicator, so a device that is only
+        played through has to give up its inputs.
+
+        An IOProc receives null data for a stream it doesn't use.
+    */
+    void setInputStreamsUsed (AudioDeviceIOProcID processorId, bool shouldUseInputs)
+    {
+        const auto numStreams = getStreams (PlaybackDirection::input).size();
+
+        if (numStreams == 0)
+            return;
+
+        MemoryBlock block { offsetof (AudioHardwareIOProcStreamUsage, mStreamIsOn) + numStreams * sizeof (UInt32), true };
+        auto* usage = static_cast<AudioHardwareIOProcStreamUsage*> (block.getData());
+        usage->mIOProc = reinterpret_cast<void*> (processorId);
+        usage->mNumberStreams = (UInt32) numStreams;
+        std::fill_n (usage->mStreamIsOn, numStreams, shouldUseInputs ? 1u : 0u);
+
+        setVariableSizeProperty ({ kAudioDevicePropertyIOProcStreamUsage, PlaybackDirection::input }, block);
     }
 
     int getStreamLatency (PlaybackDirection direction, int stream = 0) const
@@ -1350,9 +1380,13 @@ public:
           listener (listenerIn)
     {}
 
-    bool start()
+    bool start (bool shouldUseInputs)
     {
         numOverloads = 0;
+
+        if (created)
+            device.setInputStreamsUsed (processorId, shouldUseInputs);
+
         const auto started = created
             && device.isAlive()
             && tryMultiple ([&] { return checkStatus (AudioDeviceStart (device.getId(), processorId)); }, 3);
@@ -1405,8 +1439,9 @@ private:
     {
         const auto numSamples = (int) std::invoke ([&]
         {
-            const auto& buffer = inInputData->mNumberBuffers > 0 ? inInputData->mBuffers[0]
-                                                                 : outOutputData->mBuffers[0];
+            const auto inputIsUsed = inInputData->mNumberBuffers > 0 && inInputData->mBuffers[0].mData != nullptr;
+            const auto& buffer = inputIsUsed ? inInputData->mBuffers[0]
+                                             : outOutputData->mBuffers[0];
 
             return (size_t) buffer.mDataByteSize / (size_t) buffer.mNumberChannels / sizeof (float);
         });
@@ -1496,7 +1531,15 @@ public:
         callback->audioDeviceAboutToStart (juceDevice);
         playing = true;
 
-        if (! processor.start())
+        const auto numActive = [this] (PlaybackDirection direction)
+        {
+            return buffers[direction].getNumChannels();
+        };
+
+        const auto onlyPlays = numActive (PlaybackDirection::input) == 0
+                            && numActive (PlaybackDirection::output) > 0;
+
+        if (! processor.start (! onlyPlays))
         {
             callback->audioDeviceError ("Failed to start device");
             stopInternal();
