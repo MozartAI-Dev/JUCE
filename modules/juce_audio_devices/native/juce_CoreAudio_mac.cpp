@@ -903,7 +903,9 @@ public:
         usage->mNumberStreams = (UInt32) numStreams;
         std::fill_n (usage->mStreamIsOn, numStreams, shouldUseInputs ? 1u : 0u);
 
-        setVariableSizeProperty ({ kAudioDevicePropertyIOProcStreamUsage, PlaybackDirection::input }, block);
+        if (! setVariableSizeProperty ({ kAudioDevicePropertyIOProcStreamUsage, PlaybackDirection::input }, block))
+            Logger::writeToLog ("CoreAudio: " + getName() + " refused to "
+                                + (shouldUseInputs ? "use" : "give up") + " its input streams");
     }
 
     int getStreamLatency (PlaybackDirection direction, int stream = 0) const
